@@ -1,51 +1,57 @@
-# PULSE — Edge AI predictive maintenance (Step 14)
+# PULSE — Step 14B: USB UART to shared cloud monitoring
 
-A responsive dark monitoring dashboard adapted from the original project and the supplied visual reference. Live values originate from the Step 13 CAN system, not from synthetic defaults. No RUL, projected threshold, efficiency, or regression score is displayed or exported. The internal experimental regression is retained in TX for future research, but its outputs are suppressed. Health and relative performance are baseline-derived indicators, not physical calibration.
+This is an update to the existing Step 14 project. All existing file and folder names are retained. The TX/RX firmware is byte-for-byte unchanged: both ESP32s use CAN and receiver USB UART, not Wi-Fi. The dashboard has two separate modes: public cloud monitoring (default) and direct local USB fallback. The Python gateway is the only provided publisher; the dashboard has no upload or motor-control functions. RUL, efficiency and R² remain omitted. Health and performance are relative baseline indices.
 
-## 1. Firmware update
+## 1. Replace existing GitHub files
 
-Upload `firmware/Step_14_CAN_Receiver/Step_14_CAN_Receiver.ino` to the receiver ESP32, then `firmware/Step_14_CAN_Transmitter/Step_14_CAN_Transmitter.ino` to the transmitter with motor supply disconnected. Use the existing board settings and libraries. CAN remains 125 kbps, TX GPIO5/RX GPIO4, four frames per window. Frame 0x304's former trend fields are reserved (0xFFFF); its queue-drop diagnostic is preserved. Update both nodes. LCD cycles health, severity/performance and vibration/acoustic readings. TX CSV and RX JSON no longer print the omitted metrics. Sensor and protection code and the improved LCD/I2S scheduling are unchanged. Default `RELAY_OUTPUT_ENABLED=false` is intentional: retain simulation until relay polarity, contact ratings, boot behavior and safe cutoff have been independently verified. No remote motor control is provided. For a previously verified physical relay, restore only your verified configuration after reviewing the firmware, with motor power disconnected. Bench protection is not an industrial safety system.
+Extract this ZIP. In your existing repository, replace the files at their original paths (not inside an extra enclosing folder): `api/telemetry.js`, `dashboard/index.html`, `dashboard/css/style.css`, `dashboard/js/app.js`, `gateway/serial_to_cloud.py`, `README.md`, `TEST_NOTES.md`. Other files are unchanged. Use GitHub Desktop or drag the extracted folders and root files into GitHub's upload page; verify paths before committing. Never upload secrets. Commit to the production branch (normally main). Vercel settings stay Framework Other, root `./`, output `dashboard`, no build command. `vercel.json` is unchanged. No new Arduino upload is needed if Step 14 already works.
 
-## 2. Local dashboard — recommended first test
+## 2. Configure cloud storage and your unique publisher credential
 
-On Windows, extract the ZIP and open Command Prompt in the `predictive-maintenance` folder. Run:
+Create a Redis database at https://console.upstash.com/ (or use your existing one). Find its REST URL and REST token in the database details. Generate a fresh private publishing secret in Windows CMD:
+
+```cmd
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Copy the generated value privately. In Vercel > your project > Settings > Environment Variables, add these four variables to Production:
+
+| Name | Value |
+|---|---|
+| DEVICE_ID | PULSE-DJ-01 (example; choose your own unique 3–64 character ID with letters, numbers, hyphens or underscores) |
+| DEVICE_WRITE_TOKEN | Your freshly generated secret (at least 32 characters) |
+| UPSTASH_REDIS_REST_URL | REST URL from your Upstash database |
+| UPSTASH_REDIS_REST_TOKEN | REST token from your Upstash database |
+
+Use the read/write REST token, not a read-only Redis token. Do not add these values to GitHub, dashboard JS, or firmware. `DASHBOARD_READ_TOKEN` from the old version is no longer needed; remove it if present. Redeploy after saving environment variables. Use your real **production** Vercel URL. Anyone who visits it can read the telemetry, including history; do not use this public design for confidential equipment data. The public ID is an identifier, not a password. The write secret is a bearer credential: anyone with it can publish; rotate it immediately if exposed. The server validates structure, timestamps, device ID and token, but does not attest the physical origin of a measurement.
+
+Open `https://YOUR-PROJECT.vercel.app/api/telemetry` in a browser. It should show JSON with your device_id, latest:null, history:[], live:false for a new database. A 503 means storage/environment configuration needs checking. A 404 means routing/deployment needs checking.
+
+## 3. Owner: publish data from USB UART
+
+On the equipment laptop connect the **receiver ESP32** by USB. Close Arduino Serial Monitor and any browser USB connection. In Windows CMD open the extracted project folder:
+
+```cmd
+python -m pip install -r gateway\requirements.txt
+python gateway\serial_to_cloud.py --port COM4 --device-id PULSE-DJ-01 --url https://YOUR-PROJECT.vercel.app/api/telemetry
+```
+
+Replace COM4 with the receiver port, the ID with the exact Vercel DEVICE_ID, and the URL with your production URL. When prompted, paste your DEVICE_WRITE_TOKEN and press Enter. The input is hidden. It is not stored by the script; alternatively supply it as a private environment variable. Successful records show `Published 200 <sequence>` every ~2 seconds. The laptop must remain powered, connected by USB, and connected to the internet; Ethernet can be used if you want a completely wired path. No Python program is needed on any viewer device. Do not run multiple publishers for the same unit. Keep the laptop clock synchronized. If the network fails the script continues reading USB and discards stale unsent records instead of replaying them as current. A loss of USB may require restarting the script. Stop with Ctrl+C. The dashboard marks data stale after approximately 6.5 seconds plus polling delay.
+
+## 4. Viewers: open the dashboard URL
+
+Cloud monitoring starts automatically, with no sign-in, token, or USB required. Public viewers may view measurements and export reports; the API rejects unauthorized writes. The cloud polls every 3 seconds and loads new records using a cursor, including history that existed before the viewer opened the page. The latest 1,800 successfully published CAN records are shared across devices (~one hour at a 2-second cadence). This is a rolling record count, not permanent archival storage; outages or dropped records mean gaps. Report time filters use local time, exports use ISO timestamps. PDF uses browser Print / Save PDF. Export CSV regularly. No simulated data is substituted. Cloud usage and costs depend on Vercel/Upstash plans; monitor the quotas, stop the publisher when not testing, and close unused viewer tabs. For continuous use, plan storage, rate limiting and monitoring accordingly.
+
+## 5. Separate local USB fallback
+
+If cloud or internet is unavailable, stop the Python publisher (Ctrl+C), close the receiver Serial Monitor, and use the Local USB fallback button in Chrome or Edge. To use it without any internet, run from the extracted project root:
 
 ```cmd
 python -m http.server 8000 --bind 127.0.0.1 --directory dashboard
 ```
 
-Open `http://localhost:8000` in desktop Google Chrome or Microsoft Edge. Connect the **receiver** ESP32 by USB. Close its Arduino Serial Monitor (only one program can own a COM port). Scroll to Connection, click **Connect USB receiver**, choose the receiver COM port, and approve access. Baud is fixed at 115200. No Wi-Fi credentials, npm install, or external JS CDN are needed for this mode. A new complete CAN record appears approximately every two seconds. Start Demo is optional and visibly labelled; it never auto-starts. Browser serial requires a supported secure context (localhost or HTTPS). Other browsers and phones should use optional cloud mode below.
+Open http://localhost:8000 and choose Local USB fallback, then select the receiver COM port. The cloud request may initially fail on localhost; that is expected. Local mode stores up to 10,000 records in this browser, subject to quota, separately from cloud history. No POST or upload occurs in browser USB mode. To switch back, click Cloud monitoring (which releases the browser serial port), then restart the Python publisher. A different viewer can remain in cloud mode. Only one program can use the receiver COM port at once.
 
-## 3. Reports
+## 6. Step 15: final system validation
 
-The report section filters received telemetry by local date/time. Preview shows up to 12 latest selected records; CSV and Print / Save PDF include all selected records. For PDF choose Save as PDF in the browser print dialog. A range with no data does not silently export other dates. Report summary includes average available health and counts of warning, critical and tripped windows (not unique trips). Null health values remain blank in CSV. Live history is stored in this browser's localStorage, capped at 10,000 records (roughly 5.5 hours of continuous two-second records); browser quota and clearing storage can reduce availability. Demo history is separate and in memory. Event list records state changes in the current connection session; CSV retains states for recorded windows. Reports do not estimate operating hours from missing data. Export regularly for archival records.
-
-## 4. Vercel hosting later
-
-Push the **project root** containing `vercel.json`, `dashboard/`, `api/`, and `package.json` to a Git repository, then import that root in Vercel. Framework: Other; no build command; output directory: `dashboard` (already configured). The HTTPS dashboard can use direct USB from the equipment laptop, without any cloud storage. Hosting the page does not by itself make hardware reachable from a remote phone. No insecure WebSocket to a local address is used.
-
-### Optional remote monitoring (phone / another computer)
-
-A small authenticated Vercel Function and an optional Python USB gateway are included. They use Upstash Redis REST as a latest-record mailbox; the ESP32 still sends CAN data to the receiver. The laptop must stay connected to the receiver and online. This is not direct ESP32 Wi-Fi and not continuous cloud history. Each viewer's browser saves only the samples it receives while connected. A mobile user can view the responsive page by entering the hosted read token. Hosting/storage usage limits and costs may apply, especially for continuous two-second traffic.
-
-1. Create an Upstash Redis database and configure these Vercel environment variables: `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `DEVICE_WRITE_TOKEN`, `DASHBOARD_READ_TOKEN`. Generate two distinct long random tokens (e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"` twice). Keep write and Redis tokens secret. Do not commit tokens. Redeploy after changes.
-2. On the equipment laptop, close Arduino Serial Monitor and disconnect any browser USB session. In Command Prompt from the project root:
-
-```cmd
-python -m pip install -r gateway\requirements.txt
-set DEVICE_WRITE_TOKEN=YOUR_PRIVATE_DEVICE_WRITE_TOKEN
-python gateway\serial_to_cloud.py --port COM4 --url https://YOUR-PROJECT.vercel.app/api/telemetry
-```
-
-Replace COM4 with the **receiver** port and the URL/token with your actual values. Keep the laptop clock synchronized. Use HTTPS. The script posts only the latest record; network failures do not stop local motor monitoring. Never share the write token with dashboard viewers. The API accepts only authenticated reads/writes and validates the visible fields; data expires after 20 seconds, and the page considers data stale after 6.5 seconds.
-3. Open the Vercel URL on a desktop or phone. Enter the separate read token in Connection, click Connect cloud feed. It polls the same-origin HTTPS API every two seconds. No gateway software is needed on the viewing device. Stop the gateway with Ctrl+C when finished.
-
-## 5. Verification checklist
-
-- Idle: motor state IDLE; health, severity, performance unavailable, sensor measurements remain visible.
-- Motor A: NORMAL / HEALTHY. Motor B: ABNORMAL / WARNING (depending on measured indices).
-- Transition/invalid: no fabricated health or performance; invalid signals blank.
-- With motor power off, use existing TX test-trip command `T` to verify receiver and dashboard show TRIPPED / TEST_TRIP; confirm simulation vs hardware indicator. No remote restart.
-- With motor off, disconnect CAN and confirm offline state after timeout; reconnect and verify restoration.
-- Generate report for recorded time range, export CSV and print PDF; verify no omitted metrics or demo data mixed into live report.
-- Compilation/flash memory and physical hardware behavior require Arduino IDE testing; optional Vercel/Redis deployment requires real credentials and has not been performed.
+Test idle/normal/abnormal states with fresh labelled sessions; calculate live accuracy and abnormal recall; compare sensor/health values at TX, RX, LCD, USB and cloud; measure inference and end-to-end latency; verify invalid data handling, CAN disconnect/recovery, publisher stop/restart, unauthorized writes, report contents and browser fallback. Test relay polarity, contact ratings, safe boot behavior and manual latch/reset only with motor supply disconnected first, then use the existing test-trip command with safe bench conditions. Never deliberately damage a motor. Relay remains a prototype, not a certified safety system. Report actual memory usage, test counts and results; do not claim unmeasured metrics. RUL/efficiency remain outside the displayed outputs. No retraining required for this update.
