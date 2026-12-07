@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_system.h>
 #include <driver/twai.h>
 #include <Wire.h>
 #include <driver/i2s_std.h>
@@ -440,14 +441,19 @@ static void clearTrend() { trendCount=trendNext=0; trendStart=millis(); }
 static double clamp01(double x) { return fmax(0.0,fmin(1.0,x)); }
 // STEP 12: bench protection only. Verify polarity and contacts with motor supply disconnected.
 static constexpr int RELAY_PIN=26;
-static constexpr bool RELAY_OUTPUT_ENABLED=false; // change only after reviewing bench wiring
-static constexpr bool RELAY_ACTIVE_LOW=true; // assumption: verify module with no motor supply
+static constexpr bool RELAY_OUTPUT_ENABLED=true; // verify with motor supply disconnected before use
+static constexpr bool RELAY_ACTIVE_LOW=true; // requested active-high: HIGH energizes, LOW releases
 static constexpr uint32_t GRACE_MS=10000;
 static bool armed=false, tripped=false;
 static const char *tripReason="NONE";
 static uint32_t armedAt=0, lastReport=0;
 static unsigned criticalCount=0;
 static bool idleReady=false;
+static uint32_t controlNonce=0, permitAt=0;
+static bool startPermit=false;
+static void renewNonce(){ do {controlNonce=esp_random();} while(!controlNonce || controlNonce==0xffffffffUL); }
+static bool freshIdle(){return idleReady && (uint32_t)(millis()-lastReport)<3000;}
+static bool remoteStartReady(){return RELAY_OUTPUT_ENABLED && startPermit && (uint32_t)(millis()-permitAt)<60000 && !armed && !tripped && freshIdle();}
 static char commandBuffer[16];
 static unsigned commandLen=0;
 static bool commandOverflow=false;
@@ -460,11 +466,12 @@ static void relayWrite(bool on) {
   if(RELAY_OUTPUT_ENABLED) digitalWrite(RELAY_PIN,(on==RELAY_ACTIVE_LOW)?LOW:HIGH);
 }
 static void trip(const char *why) {
-  relayWrite(false); armed=false; tripped=true; tripReason=why; criticalCount=0;
+  relayWrite(false); armed=false; startPermit=false; renewNonce(); tripped=true; tripReason=why; criticalCount=0;
 }
 static void protectionUpdate(int confirmed,const char *status) {
   lastReport=millis();
   idleReady=confirmed==0 && strcmp(status,"IDLE")==0;
+  if(startPermit && !idleReady){startPermit=false;renewNonce();}
   if(!armed) { criticalCount=0; return; }
   if(strcmp(status,"SENSOR_FAULT")==0) { trip("SENSOR_FAULT"); return; }
   if((uint32_t)(millis()-armedAt)<GRACE_MS) { criticalCount=0; return; }
@@ -473,6 +480,7 @@ static void protectionUpdate(int confirmed,const char *status) {
 }
 static void serviceCommands() {
   if(armed && (uint32_t)(millis()-lastReport)>6500) trip("STALE_DATA");
+  if(startPermit && (uint32_t)(millis()-permitAt)>=60000){startPermit=false;renewNonce();}
   while(Serial.available()) {
     char ch=Serial.read();
     if(ch!='\r' && ch!='\n') {
@@ -484,16 +492,18 @@ static void serviceCommands() {
     char c=(commandLen==1 && !commandOverflow)?commandBuffer[0]:'?';
     commandLen=0; commandOverflow=false;
     if(c=='S'||c=='s') { trip("MANUAL_STOP"); Serial.println("# STOP latched"); }
+    else if(c=='E'||c=='e') { if(RELAY_OUTPUT_ENABLED && !armed && !tripped && freshIdle()){startPermit=true; permitAt=millis(); renewNonce(); Serial.println("# One dashboard START enabled for 60s");} else Serial.println("# Enable denied: fresh idle and no trip required"); }
+    else if(c=='D'||c=='d') {startPermit=false;renewNonce(); Serial.println("# Dashboard START disabled");}
     else if(c=='T'||c=='t') { trip("TEST_TRIP"); Serial.println("# TEST trip latched"); }
     else if(c=='R'||c=='r') {
-      if(!armed && idleReady && (uint32_t)(millis()-lastReport)<3000) { tripped=false; tripReason="NONE"; Serial.println("# RESET: disarmed"); }
+      if(!armed && idleReady && (uint32_t)(millis()-lastReport)<3000) { tripped=false; startPermit=false; renewNonce(); tripReason="NONE"; Serial.println("# RESET: disarmed"); }
       else Serial.println("# RESET denied: confirmed fresh idle required");
     } else if(c=='A'||c=='a') {
       if(!armed && !tripped && idleReady && (uint32_t)(millis()-lastReport)<3000) {
-        armed=true; armedAt=millis(); criticalCount=0; relayWrite(true);
+        startPermit=false; renewNonce(); armed=true; armedAt=millis(); criticalCount=0; relayWrite(true);
         Serial.println(RELAY_OUTPUT_ENABLED?"# ARMED: motor supply enabled":"# ARMED: simulation only");
       } else Serial.println("# ARM denied: fresh confirmed idle and no latch required");
-    } else Serial.println("# Commands: A arm, S stop, R reset, T test trip");
+    } else Serial.println("# Commands: A local arm, S stop, R reset, T test trip, E enable dashboard start, D disable");
   }
 }
 // Common PCF8574 backpack map: P0 RS, P1 RW, P2 E, P3 backlight, P4-P7 data.
@@ -559,7 +569,7 @@ static void lcdService() {
 }
 
 
-// Step 13: read-only telemetry, Classical CAN, standard identifiers.
+// Step 14: telemetry and bounded owner control, Classical CAN, standard identifiers.
 static bool canReady=false;
 static uint32_t canQueueDrops=0;
 static void canInit() {
@@ -577,8 +587,21 @@ static void canService() {
   if(twai_get_status_info(&st)!=ESP_OK) return;
   if(st.state==TWAI_STATE_BUS_OFF) twai_initiate_recovery();
   else if(st.state==TWAI_STATE_STOPPED) twai_start();
-  // Drain any incoming frames; no remote control is accepted.
-  twai_message_t m={}; for(int i=0;i<4 && twai_receive(&m,0)==ESP_OK;++i) {}
+  // A command must refer to the latest measurement and current one-shot session.
+  twai_message_t m={}; for(int i=0;i<4 && twai_receive(&m,0)==ESP_OK;++i) {
+    if(m.extd || m.rtr || m.identifier!=0x310 || m.data_length_code!=8 || m.data[7]!=0xA7) continue;
+    uint32_t nonce=0; for(unsigned j=0;j<4;j++) nonce|=(uint32_t)m.data[j]<<(8*j);
+    uint16_t seq=(uint16_t)m.data[4]|((uint16_t)m.data[5]<<8);
+    if(nonce!=controlNonce || seq!=(uint16_t)windowNumber || (uint32_t)(millis()-lastReport)>=2500 || !RELAY_OUTPUT_ENABLED) continue;
+    if(m.data[6]==1 && remoteStartReady()) {
+      startPermit=false; renewNonce(); armed=true; armedAt=millis(); criticalCount=0; relayWrite(true);
+      Serial.println("# Dashboard START accepted");
+    } else if(m.data[6]==2) {
+      relayWrite(false); armed=false; startPermit=false; renewNonce(); criticalCount=0;
+      // Ordinary operator OFF does not clear any pre-existing protective latch.
+      Serial.println("# Dashboard STOP accepted");
+    }
+  }
 }
 static uint16_t canValue(double v,double scale) {
   if(!isfinite(v)||v<0||v*scale>65534.0) return 65535;
@@ -599,11 +622,11 @@ static uint8_t canCode(const char *s,const char *const *names,unsigned n) {
 static void canPublish(int raw,int confirmed,const char *status,double health,double severity,double perf,double vib,double audio,double rx) {
   const char *const statuses[]={"IDLE","HEALTHY","WARNING","CRITICAL_INDEX","TRANSITION","INVALID","SENSOR_FAULT"};
   const char *const reasons[]={"NONE","CRITICAL_INDEX","SENSOR_FAULT","STALE_DATA","MANUAL_STOP","TEST_TRIP"};
-  uint8_t b[6]={uint8_t(raw+1),uint8_t(confirmed+1),canCode(status,statuses,7),uint8_t((tripped?2:armed?1:0)|(RELAY_OUTPUT_ENABLED?4:0)),canCode(tripReason,reasons,6),uint8_t(criticalCount>255?255:criticalCount)};
+  uint8_t b[6]={uint8_t(raw+1),uint8_t(confirmed+1),canCode(status,statuses,7),uint8_t((tripped?2:armed?1:0)|(RELAY_OUTPUT_ENABLED?4:0)|(remoteStartReady()?8:0)),canCode(tripReason,reasons,6),uint8_t(criticalCount>255?255:criticalCount)};
   canFrame(0x301,b);
   canPut(b,canValue(health,100));canPut(b+2,canValue(severity,100));canPut(b+4,canValue(perf,100));canFrame(0x302,b);
   canPut(b,canValue(raw<0?-1:vib,1000));canPut(b+2,canValue(raw<0?-1:audio,100000));canPut(b+4,canValue(raw<0?-1:rx,1000));canFrame(0x303,b);
-  canPut(b,65535);canPut(b+2,65535); /* reserved; diagnostics only */ canPut(b+4,(uint16_t)canQueueDrops);canFrame(0x304,b);
+  for(unsigned j=0;j<4;j++) b[j]=(uint8_t)(controlNonce>>(8*j)); canPut(b+4,(uint16_t)canQueueDrops);canFrame(0x304,b);
 }
 
 static void monitorCondition(int raw, double vib, double audio, double rx) {
@@ -770,7 +793,7 @@ void setup() {
   Wire.setClock(100000);
   Wire.setTimeOut(10);
   lcdInit();
-  Serial.println("# Commands: A arm, S stop, R reset, T test trip");
+  Serial.println("# Commands: A local arm, S stop, R reset, T test trip, E enable dashboard start, D disable");
 
   for (unsigned i=0;i<VIB_FFT;++i) hannV[i]=0.5f-0.5f*cosf(2*PI*i/(VIB_FFT-1));
   for (unsigned i=0;i<MIC_FFT;++i) hannM[i]=0.5f-0.5f*cosf(2*PI*i/(MIC_FFT-1));
@@ -790,12 +813,13 @@ void setup() {
 
   // Initialize microphone
 
+  renewNonce();
   canInit();
   setupMicrophone();
 
   Serial.println("INMP441 I2S initialized");
 
-  // Keep motor supply disconnected for initial tests. CAN telemetry active; no remote commands.
+  // Keep motor supply disconnected for initial tests. CAN telemetry and guarded operator commands active.
 
   Serial.println("Sampling started");
 

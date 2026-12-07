@@ -1,57 +1,52 @@
-# PULSE — Step 14B: USB UART to shared cloud monitoring
+# PULSE — Step 14B relay-control update
 
-This is an update to the existing Step 14 project. All existing file and folder names are retained. The TX/RX firmware is byte-for-byte unchanged: both ESP32s use CAN and receiver USB UART, not Wi-Fi. The dashboard has two separate modes: public cloud monitoring (default) and direct local USB fallback. The Python gateway is the only provided publisher; the dashboard has no upload or motor-control functions. RUL, efficiency and R² remain omitted. Health and performance are relative baseline indices.
+Updated from the uploaded working project, keeping all 13 original paths and filenames. Sensor acquisition, TinyML, health indices, LCD rotation, CAN telemetry, public cloud history and report export are retained. RUL, efficiency and R² remain excluded from visible monitoring. No ESP32 Wi-Fi is used. Both firmware files, the Python gateway, API and dashboard must be updated together.
 
-## 1. Replace existing GitHub files
+## 1. Electrical verification — before connecting motor power
 
-Extract this ZIP. In your existing repository, replace the files at their original paths (not inside an extra enclosing folder): `api/telemetry.js`, `dashboard/index.html`, `dashboard/css/style.css`, `dashboard/js/app.js`, `gateway/serial_to_cloud.py`, `README.md`, `TEST_NOTES.md`. Other files are unchanged. Use GitHub Desktop or drag the extracted folders and root files into GitHub's upload page; verify paths before committing. Never upload secrets. Commit to the production branch (normally main). Vercel settings stay Framework Other, root `./`, output `dashboard`, no build command. `vercel.json` is unchanged. No new Arduino upload is needed if Step 14 already works.
+The transmitter now has `RELAY_OUTPUT_ENABLED=true`, `RELAY_ACTIVE_LOW=false`, `RELAY_PIN=26`: HIGH commands coil energization and LOW releases it. This inverts the previous firmware assumption. It does not change the electrical behavior of a physical relay board: verify that your module actually operates active-high and accepts safe 3.3 V control. If it does not, do not connect motor power; use the correct trigger configuration/interface. Use COM and NO (normally open), verify DC inductive load and starting-current contact ratings, suitable flyback suppression, common reference as applicable, and appropriate hardware input bias so the coil stays de-energized during boot/reset/power loss. Do not rely on software to hold a floating pin safe. Keep a physical power disconnect accessible, secure the bench and keep the shaft clear. This is supervised prototype control, not an industrial safety system or emergency stop. Commands indicate requested coil state, not measured contact position or proof of motor rotation. Network loss does not necessarily stop a running motor; local protection remains autonomous.
 
-## 2. Configure cloud storage and your unique publisher credential
+Disconnect 12 V motor power before uploading or testing. Compile and upload both unchanged-name sketches in `firmware/Step_14_CAN_Transmitter/` and `firmware/Step_14_CAN_Receiver/` to their respective ESP32s. Keep 125 kbps, GPIO 5/4 CAN and 115200 USB baud. In TX Arduino Serial Monitor at 115200, select Newline, wait for confirmed IDLE. Use A (local arm) and S (latched stop); measure COM–NO continuity: open at boot and stop, closed after arm. After S, R resets the latch without starting. Test reset/power cycling with motor supply disconnected. Verify the relay is physically off before reconnecting the supply with power off. Do not proceed with live motor testing if any result is unexpected.
 
-Create a Redis database at https://console.upstash.com/ (or use your existing one). Find its REST URL and REST token in the database details. Generate a fresh private publishing secret in Windows CMD:
+## 2. GitHub and Vercel redeployment
+
+Stop the old gateway with Ctrl+C. Extract this archive, then replace the contents of your existing project root. Do not add an extra nested `predictive-maintenance` folder. All file names remain unchanged. The files that changed are the two `.ino` files, `api/telemetry.js`, `dashboard/index.html`, `dashboard/css/style.css`, `dashboard/js/app.js`, `gateway/serial_to_cloud.py`, `README.md`, and `TEST_NOTES.md`. Keep your existing repository and Vercel domain; `vercel.json`, package.json, requirements and .gitignore are unchanged.
+
+Keep the existing production environment variables DEVICE_ID, DEVICE_WRITE_TOKEN, UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN. Keep the existing Redis database and history. Generate a separate control token in CMD:
 
 ```cmd
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Copy the generated value privately. In Vercel > your project > Settings > Environment Variables, add these four variables to Production:
+Add `RELAY_CONTROL_TOKEN` in Vercel project Settings > Environment Variables, Production. Use a distinct random value; never commit it to GitHub. Public visitors need no token to read. Control and telemetry credentials have different privileges. The control token is entered into the dashboard password field and used only in an authenticated HTTPS request; it is not saved by the app. Anyone who possesses this token can request commands, so keep it private and rotate it if exposed. The existing publisher token remains only in the gateway. Commit the updated files to the existing production branch, normally main, and ensure Vercel creates a fresh production deployment after the variable change. If needed use Deployments > Redeploy. Keep existing Framework Other, root `./`, output `dashboard`, no build command. Open the production URL and refresh (Ctrl+F5). No new database required.
 
-| Name | Value |
-|---|---|
-| DEVICE_ID | PULSE-DJ-01 (example; choose your own unique 3–64 character ID with letters, numbers, hyphens or underscores) |
-| DEVICE_WRITE_TOKEN | Your freshly generated secret (at least 32 characters) |
-| UPSTASH_REDIS_REST_URL | REST URL from your Upstash database |
-| UPSTASH_REDIS_REST_TOKEN | REST token from your Upstash database |
+## 3. Start the updated USB gateway
 
-Use the read/write REST token, not a read-only Redis token. Do not add these values to GitHub, dashboard JS, or firmware. `DASHBOARD_READ_TOKEN` from the old version is no longer needed; remove it if present. Redeploy after saving environment variables. Use your real **production** Vercel URL. Anyone who visits it can read the telemetry, including history; do not use this public design for confidential equipment data. The public ID is an identifier, not a password. The write secret is a bearer credential: anyone with it can publish; rotate it immediately if exposed. The server validates structure, timestamps, device ID and token, but does not attest the physical origin of a measurement.
-
-Open `https://YOUR-PROJECT.vercel.app/api/telemetry` in a browser. It should show JSON with your device_id, latest:null, history:[], live:false for a new database. A 503 means storage/environment configuration needs checking. A 404 means routing/deployment needs checking.
-
-## 3. Owner: publish data from USB UART
-
-On the equipment laptop connect the **receiver ESP32** by USB. Close Arduino Serial Monitor and any browser USB connection. In Windows CMD open the extracted project folder:
+Open CMD inside the extracted `predictive-maintenance` root. Close the receiver's Serial Monitor and browser USB session first. Install the existing requirement if needed:
 
 ```cmd
 python -m pip install -r gateway\requirements.txt
-python gateway\serial_to_cloud.py --port COM4 --device-id PULSE-DJ-01 --url https://YOUR-PROJECT.vercel.app/api/telemetry
+python gateway\serial_to_cloud.py --port COM11 --device-id PULSE-DJ-01 --url https://predictive-maintenance-xi.vercel.app/api/telemetry
 ```
 
-Replace COM4 with the receiver port, the ID with the exact Vercel DEVICE_ID, and the URL with your production URL. When prompted, paste your DEVICE_WRITE_TOKEN and press Enter. The input is hidden. It is not stored by the script; alternatively supply it as a private environment variable. Successful records show `Published 200 <sequence>` every ~2 seconds. The laptop must remain powered, connected by USB, and connected to the internet; Ethernet can be used if you want a completely wired path. No Python program is needed on any viewer device. Do not run multiple publishers for the same unit. Keep the laptop clock synchronized. If the network fails the script continues reading USB and discards stale unsent records instead of replaying them as current. A loss of USB may require restarting the script. Stop with Ctrl+C. The dashboard marks data stale after approximately 6.5 seconds plus polling delay.
+Use the actual receiver COM port, current device ID and production URL. At the hidden prompt paste your existing DEVICE_WRITE_TOKEN (not RELAY_CONTROL_TOKEN) and press Enter. Successful telemetry shows `Published 200 <sequence>`. The computer stays connected by USB and online; Ethernet is supported. No wireless on either ESP32.
 
-## 4. Viewers: open the dashboard URL
+## 4. Dashboard controls (supervised, beside bench)
 
-Cloud monitoring starts automatically, with no sign-in, token, or USB required. Public viewers may view measurements and export reports; the API rejects unauthorized writes. The cloud polls every 3 seconds and loads new records using a cursor, including history that existed before the viewer opened the page. The latest 1,800 successfully published CAN records are shared across devices (~one hour at a 2-second cadence). This is a rolling record count, not permanent archival storage; outages or dropped records mean gaps. Report time filters use local time, exports use ISO timestamps. PDF uses browser Print / Save PDF. Export CSV regularly. No simulated data is substituted. Cloud usage and costs depend on Vercel/Upstash plans; monitor the quotas, stop the publisher when not testing, and close unused viewer tabs. For continuous use, plan storage, rate limiting and monitoring accordingly.
+Open the hosted dashboard, in Cloud monitoring. In Motor relay control enter the separate RELAY_CONTROL_TOKEN. Only the authenticated owner can queue START/STOP. Public visitors can see monitoring and reports; no control without token. The UI only enables requests on fresh live hardware telemetry.
 
-## 5. Separate local USB fallback
+- Wait until TX and dashboard show IDLE / DISARMED. With the motor supply initially disconnected, send `E` (Newline) in the **transmitter** Serial Monitor. This gives one START permission for 60 s. TX's own USB serial is separate from receiver COM11; leave the gateway running on receiver. If using a different TX USB port, choose the correct port.
+- Wait for `LOCAL START PERMITTED` in the dashboard. Click Motor ON and confirm that you are physically beside the bench and it is safe. START consumes the permission and is rejected by TX if stale, not idle, already armed or latched. The relay is initially OFF and no automatic restart occurs.
+- The dashboard queues the request for at most 5 seconds and waits for new telemetry. The gateway receives it in a fresh telemetry POST response, forwards it via USB UART, RX sends one CAN command frame 0x310, and TX validates the current sequence/session before switching. A queued or forwarded request is not confirmation. Verify the physical relay and the reported ARMED state. If no state change is observed, inspect locally; never rely on a remote button to stop a hazard. No automatic retries.
+- Motor OFF disarms an armed relay without creating a new fault latch, preserving any existing protective latch. To start again, wait for fresh confirmed idle and send E again. `D` disables start permission. Local `S` and `T` latch stop/test trip; `R` only clears a latch while confirmed idle, and does not restart. `A` remains local arming. No cloud reset or test-trip command is implemented. Lock clears the input; it does not cancel already queued commands or stop the motor.
+- Existing critical-index protection: 3 consecutive critical confirmed windows after the 10 s startup grace period; sensor fault after 3 consecutive invalid windows; local stale-data watchdog while the main loop runs. Thresholds remain prototype indices, not certified safety limits. The remote permit is revoked on trip, unexpected loss of confirmed idle, timeout, or local disable. The new nonce prevents ordinary stale command delivery across resets and accepted operations. CAN itself is not cryptographically authenticated; keep the physical bus and USB port trusted. A holder of the cloud control token can request control; no physical-origin attestation or independent contact feedback exists.
 
-If cloud or internet is unavailable, stop the Python publisher (Ctrl+C), close the receiver Serial Monitor, and use the Local USB fallback button in Chrome or Edge. To use it without any internet, run from the extracted project root:
+## 5. Local fallback and reports
 
-```cmd
-python -m http.server 8000 --bind 127.0.0.1 --directory dashboard
-```
+Local USB fallback remains monitoring-only; stop the Python gateway and close receiver Serial Monitor first. For offline monitoring run `python -m http.server 8000 --bind 127.0.0.1 --directory dashboard`, open http://localhost:8000 in Chrome or Edge and choose Local USB fallback. Relay control remains available locally through TX Serial Monitor or physical disconnect, not from the fallback website. Public cloud viewers need no hardware. Existing cloud Redis keys and rolling 1,800-record history are retained. Local browser history is separate. CSV / Print PDF remain available; report columns do not include the control token or protocol nonce. No demo data is inserted.
 
-Open http://localhost:8000 and choose Local USB fallback, then select the receiver COM port. The cloud request may initially fail on localhost; that is expected. Local mode stores up to 10,000 records in this browser, subject to quota, separately from cloud history. No POST or upload occurs in browser USB mode. To switch back, click Cloud monitoring (which releases the browser serial port), then restart the Python publisher. A different viewer can remain in cloud mode. Only one program can use the receiver COM port at once.
+## 6. Verification and troubleshooting
 
-## 6. Step 15: final system validation
-
-Test idle/normal/abnormal states with fresh labelled sessions; calculate live accuracy and abnormal recall; compare sensor/health values at TX, RX, LCD, USB and cloud; measure inference and end-to-end latency; verify invalid data handling, CAN disconnect/recovery, publisher stop/restart, unauthorized writes, report contents and browser fallback. Test relay polarity, contact ratings, safe boot behavior and manual latch/reset only with motor supply disconnected first, then use the existing test-trip command with safe bench conditions. Never deliberately damage a motor. Relay remains a prototype, not a certified safety system. Report actual memory usage, test counts and results; do not claim unmeasured metrics. RUL/efficiency remain outside the displayed outputs. No retraining required for this update.
+- No token: public buttons disabled. Wrong control token: HTTP 401. Existing writer token cannot queue relay requests; controller token cannot upload telemetry (configure distinct secrets). Wrong device ID: HTTP 403. HTTP 409: stale state, no local enable, wrong session, or pending command. Wait for current live state, do not repeatedly click. A slow network may cause a command to expire without delivery; inspect the bench. If START fails, issue E locally only when safe. If control remains unavailable, verify both new firmware sketches, gateway, deployed code, production env var and live HARDWARE mode.
+- Test with motor supply disconnected: boot/off, local arm/stop/reset, dashboard E/ON/OFF, wrong token, no E, trip prevents restart, local reset only, lost connection. Test actual motor with safe mounting, appropriate DC-rated hardware and local disconnect only after passing dry checks. Test Motor A normal and Motor B warning. A test trip can demonstrate protective cutoff without damaging the motor.
+- Step 15 remains end-to-end validation: count fresh labelled predictions, compare TX/RX/cloud, measure latencies and reliability, verify physical shutdown, unauthorized control rejection, shared monitoring, fallback and reports. Arduino compilation and real cloud/hardware integration still need validation; see TEST_NOTES.md.
